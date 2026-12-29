@@ -18,7 +18,7 @@ Design notes:
     non-ASCII characters (Hebrew) still go as Unicode.
 
 Usage:
-    python rdp_paste.py [--hotkey ctrl+shift+v] [--delay 3] [--any-window] ...
+    python rdp_paste.py [--hotkey ctrl+shift+v] [--delay 5] [--any-window] ...
     python rdp_paste.py --help
 """
 
@@ -396,6 +396,18 @@ class RdpPaster:
             user32.PostThreadMessageW(self.hook_thread_id, WM_QUIT, 0, 0)
 
     # --- typing ---------------------------------------------------------------
+    def _wait_for_window(self, target):
+        """True if target is active, or becomes active again within a second."""
+        if user32.GetForegroundWindow() == target:
+            return True
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline and not self.abort.is_set():
+            time.sleep(0.02)
+            if user32.GetForegroundWindow() == target:
+                time.sleep(self.args.start_delay / 1000.0)
+                return user32.GetForegroundWindow() == target
+        return False
+
     def _paste_worker(self, target):
         try:
             text = read_clipboard_text()
@@ -427,20 +439,22 @@ class RdpPaster:
                     if self.abort.is_set():
                         log("Cancelled after %d/%d characters." % (i, len(text)))
                         return
-                    if user32.GetForegroundWindow() != target:
+                    if not self._wait_for_window(target):
                         # never let the rest of the text land in another window
                         log("Stopped after %d/%d characters: the active window changed."
                             % (i, len(text)))
                         user32.MessageBeep(0x10)
                         return
-                    events, pause_after_newline, count = [], False, 0
-                    while i < len(text) and count < self.args.chunk and not pause_after_newline:
+                    events, after_newline, count = [], False, 0
+                    while i < len(text) and count < self.args.chunk:
                         ch = text[i]
                         append_char(events, ch, self.args.mode)
                         i, count = i + 1, count + 1
-                        pause_after_newline = ch == "\n" and newline_delay > 0
+                        if ch == "\n":
+                            after_newline = True
+                            break  # pause after Enter, the remote app may need it
                     send_inputs(events)
-                    time.sleep(max(newline_delay, delay) if pause_after_newline else delay)
+                    time.sleep(newline_delay if after_newline else delay)
             finally:
                 winmm.timeEndPeriod(1)
             log("Done.")
@@ -461,14 +475,14 @@ def main():
         description="Type the local clipboard into an RDP window via keystroke emulation.")
     parser.add_argument("--hotkey", default="ctrl+shift+v",
                         help="Hotkey, e.g. ctrl+shift+v, alt+v, ctrl+alt+f12 (default: %(default)s)")
-    parser.add_argument("--chunk", type=int, default=60,
+    parser.add_argument("--chunk", type=int, default=20,
                         help="Characters sent per SendInput batch, 1-500; 1 = one by one "
                              "(default: %(default)s)")
-    parser.add_argument("--delay", type=float, default=3,
+    parser.add_argument("--delay", type=float, default=5,
                         help="Delay between batches in ms (default: %(default)s)")
-    parser.add_argument("--newline-delay", type=float, default=20,
-                        help="Extra pause after Enter in ms, 0 = none (default: %(default)s)")
-    parser.add_argument("--start-delay", type=float, default=90,
+    parser.add_argument("--newline-delay", type=float, default=40,
+                        help="Delay after Enter in ms (default: %(default)s)")
+    parser.add_argument("--start-delay", type=float, default=150,
                         help="Pause before typing starts in ms (default: %(default)s)")
     parser.add_argument("--mode", choices=("unicode", "scancode"), default="unicode",
                         help="unicode: layout independent (default). scancode: ASCII as "

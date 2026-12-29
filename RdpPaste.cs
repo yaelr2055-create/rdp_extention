@@ -12,7 +12,7 @@
 //     regardless of the local or remote keyboard layout. Enter/Tab are real
 //     scancodes. "--mode scancode" sends ASCII as US-layout scancodes.
 //
-// Usage: RdpPaste.exe [--hotkey ctrl+shift+v] [--delay 3] [--any-window] ...
+// Usage: RdpPaste.exe [--hotkey ctrl+shift+v] [--delay 5] [--any-window] ...
 
 using System;
 using System.Collections.Generic;
@@ -27,7 +27,7 @@ using System.Windows.Forms;
 
 [assembly: System.Reflection.AssemblyTitle("RDP Paste")]
 [assembly: System.Reflection.AssemblyProduct("RDP Paste")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.0.0")]
 
 namespace RdpPaste
 {
@@ -132,7 +132,7 @@ namespace RdpPaste
     class Options
     {
         public string Hotkey = "ctrl+shift+v";
-        public int Chunk = 60, Delay = 3, NewlineDelay = 20, StartDelay = 90, MaxChars = 50000, RehookInterval = 5;
+        public int Chunk = 20, Delay = 5, NewlineDelay = 40, StartDelay = 150, MaxChars = 50000, RehookInterval = 5;
         public bool RdpOnly = true, ScancodeMode, ShowHelp;
         public Mods HotkeyMods;
         public uint HotkeyVk;
@@ -140,10 +140,10 @@ namespace RdpPaste
         public const string Usage =
             "RdpPaste.exe [options]\n\n" +
             "--hotkey ctrl+shift+v     e.g. alt+v, ctrl+alt+f12, win+v\n" +
-            "--chunk 60                characters sent per batch (1 = one by one)\n" +
-            "--delay 3                 ms between batches\n" +
-            "--newline-delay 20        extra pause after Enter in ms (0 = none)\n" +
-            "--start-delay 90          ms before typing starts\n" +
+            "--chunk 20                characters sent per batch (1 = one by one)\n" +
+            "--delay 5                 ms between batches\n" +
+            "--newline-delay 40        ms after Enter\n" +
+            "--start-delay 150         ms before typing starts\n" +
             "--mode unicode|scancode   scancode = ASCII as US-layout keys\n" +
             "--any-window              react in every window, not only RDP windows\n" +
             "--max-chars 50000         refuse longer clipboard text\n" +
@@ -246,9 +246,9 @@ namespace RdpPaste
 
         public static readonly SpeedPreset[] All =
         {
-            new SpeedPreset("איטי ובטוח", 20, 5, 40),
-            new SpeedPreset("רגיל (מומלץ)", 60, 3, 20),
-            new SpeedPreset("מהיר", 100, 1, 0),
+            new SpeedPreset("מדויק במיוחד (איטי)", 1, 15, 60),
+            new SpeedPreset("רגיל (מומלץ)", 20, 5, 40),
+            new SpeedPreset("מהיר (עלולים לחסר תווים)", 60, 3, 20),
         };
 
         // Index of the preset with exactly these values, or -1 for custom values.
@@ -275,6 +275,8 @@ namespace RdpPaste
             try { lines = File.ReadAllLines(FilePath); }
             catch (IOException) { return true; }
             catch (UnauthorizedAccessException) { return true; }
+            bool currentVersion = false;
+            int defaultChunk = o.Chunk, defaultDelay = o.Delay, defaultNewlineDelay = o.NewlineDelay;
             foreach (string line in lines)
             {
                 string[] kv = line.Split('=');
@@ -285,7 +287,17 @@ namespace RdpPaste
                     case "chunk": if (n >= 1 && n <= MaxChunk) o.Chunk = n; break;
                     case "delay": if (n <= MaxDelay) o.Delay = n; break;
                     case "newline-delay": if (n <= MaxNewlineDelay) o.NewlineDelay = n; break;
+                    case "version": currentVersion = n >= 2; break;
                 }
+            }
+            // Version 1.0 saved presets that turned out to lose characters
+            // (its "normal" and "fast"): move those users to the default speed.
+            if (!currentVersion && ((o.Chunk == 60 && o.Delay == 3 && o.NewlineDelay == 20) ||
+                                    (o.Chunk == 100 && o.Delay == 1 && o.NewlineDelay == 0)))
+            {
+                o.Chunk = defaultChunk;
+                o.Delay = defaultDelay;
+                o.NewlineDelay = defaultNewlineDelay;
             }
             return true;
         }
@@ -295,6 +307,7 @@ namespace RdpPaste
             Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
             File.WriteAllLines(FilePath, new[]
             {
+                "version=2",
                 "chunk=" + o.Chunk.ToString(CultureInfo.InvariantCulture),
                 "delay=" + o.Delay.ToString(CultureInfo.InvariantCulture),
                 "newline-delay=" + o.NewlineDelay.ToString(CultureInfo.InvariantCulture),
@@ -314,7 +327,7 @@ namespace RdpPaste
 
         public SettingsForm(Options opt, string hotkeyText, Icon icon)
         {
-            Text = "RDP Paste - הגדרות";
+            Text = "RDP Paste 1.1 - הגדרות";
             Icon = icon;
             Font = new Font("Segoe UI", 10);
             RightToLeft = RightToLeft.Yes;
@@ -764,8 +777,9 @@ namespace RdpPaste
             }
         }
 
-        // Types the text into the target window; stops as soon as another window
-        // becomes active, so the rest never lands in the wrong place.
+        // Types the text into the target window. If another window becomes active,
+        // waits briefly for the target to return and otherwise stops, so the rest
+        // is neither lost nor typed in the wrong place.
         void TypeText(string text, IntPtr target)
         {
             Native.timeBeginPeriod(1); // make the short sleeps below accurate
@@ -782,23 +796,37 @@ namespace RdpPaste
                         Notify("ההקלדה נעצרה אחרי " + i + " מתוך " + text.Length + " תווים.", false);
                         return;
                     }
-                    if (Native.GetForegroundWindow() != target)
+                    if (!WaitForWindow(target))
                     {
                         Notify("ההקלדה נעצרה כי החלון הפעיל התחלף. הוקלדו " + i + " מתוך " + text.Length + " תווים.", true);
                         return;
                     }
                     batch.Clear();
-                    bool pauseAfterNewline = false;
-                    for (int n = 0; n < chunk && i < text.Length && !pauseAfterNewline; n++)
+                    bool afterNewline = false;
+                    for (int n = 0; n < chunk && i < text.Length; n++)
                     {
-                        pauseAfterNewline = text[i] == '\n' && newlineDelay > 0;
+                        afterNewline = text[i] == '\n';
                         i = Keyboard.AppendChar(batch, text, i, opt.ScancodeMode);
+                        if (afterNewline) break; // pause after Enter, the remote app may need it
                     }
                     Keyboard.Send(batch.ToArray());
-                    Thread.Sleep(pauseAfterNewline ? Math.Max(newlineDelay, delay) : delay);
+                    Thread.Sleep(afterNewline ? newlineDelay : delay);
                 }
             }
             finally { Native.timeEndPeriod(1); }
+        }
+
+        bool WaitForWindow(IntPtr target)
+        {
+            if (Native.GetForegroundWindow() == target) return true;
+            for (int waited = 0; waited < 1000 && !abort; waited += 20)
+            {
+                Thread.Sleep(20);
+                if (Native.GetForegroundWindow() != target) continue;
+                Thread.Sleep(opt.StartDelay); // let the window take the keyboard again
+                return Native.GetForegroundWindow() == target;
+            }
+            return false;
         }
 
         static string ReadClipboardText()
