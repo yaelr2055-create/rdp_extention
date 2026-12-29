@@ -1,0 +1,5 @@
+# Built locally by build.bat; the copy for users is dist/RdpPaste.exe
+/RdpPaste.exe
+/RdpPaste.old.exe
+/RdpPaste.prev.exe
+__pycache__/
